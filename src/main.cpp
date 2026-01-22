@@ -26,9 +26,8 @@ std::string compute(const std::string &a_path, const std::string &b_path, int n)
     auto b = read_vec(b_path, n);
 
     double acc = 0.0;
-    for (int i = 0; i < n; ++i) {
-        acc += a[i] * b[i];
-    }
+
+    //write code here
 
     return write_scalar(acc);
 }
