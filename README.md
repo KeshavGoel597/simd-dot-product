@@ -1,3 +1,4 @@
+[![Review Assignment Due Date](https://classroom.github.com/assets/deadline-readme-button-22041afd0340ce965d47ae6ef1cefeee28c7c493a6346c4f15d667ab976d596c.svg)](https://classroom.github.com/a/q3we1Qu-)
 # Dot Product Template
 
 Skeleton matching `gemm_template` but for computing a single dot product. Starter code is correct but naive.
