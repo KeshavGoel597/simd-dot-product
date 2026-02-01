@@ -1,22 +1,29 @@
 /**
- * Dot Product - With Aggressive Compiler Pragmas
+ * Dot Product - read() approach (alternative to mmap)
+ * 
+ * Sometimes simple read() can be faster than mmap for:
+ * - Files that fit in cache
+ * - Sequential access patterns  
+ * - Avoiding page fault overhead
  */
 
+#include <vector>
+#include <fstream>
 #include <string>
 #include <filesystem>
 #include <immintrin.h>
 #include <fcntl.h>
 #include <unistd.h>
-#include <stdlib.h>
 #include <studentlib.h>
 
 namespace solution {
 
-__attribute__((hot, optimize("O3", "fast-math", "unroll-loops")))
 std::string compute(const std::string &a_path, const std::string &b_path, int n) {
+    // Allocate aligned buffers
     double* __restrict__ A = (double*)aligned_alloc(64, n * sizeof(double));
     double* __restrict__ B = (double*)aligned_alloc(64, n * sizeof(double));
 
+    // Direct read - potentially faster than mmap for small files
     int fd_a = open(a_path.c_str(), O_RDONLY);
     int fd_b = open(b_path.c_str(), O_RDONLY);
 
@@ -26,6 +33,7 @@ std::string compute(const std::string &a_path, const std::string &b_path, int n)
     close(fd_a);
     close(fd_b);
 
+    // Computation kernel
     __m256d s0 = _mm256_setzero_pd();
     __m256d s1 = _mm256_setzero_pd();
     __m256d s2 = _mm256_setzero_pd();
@@ -35,11 +43,11 @@ std::string compute(const std::string &a_path, const std::string &b_path, int n)
     __m256d s6 = _mm256_setzero_pd();
     __m256d s7 = _mm256_setzero_pd();
 
+    size_t i = 0;
     const size_t N = n;
 
-    #pragma GCC ivdep
-    #pragma GCC unroll 16
-    for (size_t i = 0; i + 64 <= N; i += 64) {
+    // Main loop with aligned loads
+    for (; i + 64 <= N; i += 64) {
         s0 = _mm256_fmadd_pd(_mm256_load_pd(&A[i+0]), _mm256_load_pd(&B[i+0]), s0);
         s1 = _mm256_fmadd_pd(_mm256_load_pd(&A[i+4]), _mm256_load_pd(&B[i+4]), s1);
         s2 = _mm256_fmadd_pd(_mm256_load_pd(&A[i+8]), _mm256_load_pd(&B[i+8]), s2);
@@ -59,11 +67,11 @@ std::string compute(const std::string &a_path, const std::string &b_path, int n)
         s7 = _mm256_fmadd_pd(_mm256_load_pd(&A[i+60]), _mm256_load_pd(&B[i+60]), s7);
     }
 
-    size_t i = (N / 64) * 64;
     for (; i + 4 <= N; i += 4) {
         s0 = _mm256_fmadd_pd(_mm256_load_pd(&A[i]), _mm256_load_pd(&B[i]), s0);
     }
 
+    // Reduce
     s0 = _mm256_add_pd(s0, s1);
     s2 = _mm256_add_pd(s2, s3);
     s4 = _mm256_add_pd(s4, s5);
@@ -77,19 +85,18 @@ std::string compute(const std::string &a_path, const std::string &b_path, int n)
     lo = _mm_add_pd(lo, hi);
     double result = _mm_cvtsd_f64(_mm_add_pd(lo, _mm_unpackhi_pd(lo, lo)));
 
-    for (; i < N; ++i) {
-        result += A[i] * B[i];
-    }
+    for (; i < N; ++i) result += A[i] * B[i];
 
     free(A);
     free(B);
 
-    std::string out_path = (std::filesystem::temp_directory_path() / "dot_out.dat").string();
-    int fd_out = open(out_path.c_str(), O_WRONLY | O_CREAT | O_TRUNC, 0644);
-    write(fd_out, &result, sizeof(double));
-    close(fd_out);
+    // Write output
+    std::string out = (std::filesystem::temp_directory_path() / "dot_out.dat").string();
+    int fd = open(out.c_str(), O_WRONLY | O_CREAT | O_TRUNC, 0644);
+    write(fd, &result, 8);
+    close(fd);
 
-    return out_path;
+    return out;
 }
 
 } // namespace solution
