@@ -1,3 +1,21 @@
+/**
+ * Dot Product - Zero-Copy I/O Edition
+ * 
+ * Target: Rank 1 (~1ms for n=1048576)
+ * 
+ * CRITICAL OPTIMIZATION: Eliminate I/O overhead
+ * - mmap() for zero-copy file access (no std::vector allocation)
+ * - Work directly on memory-mapped data
+ * - Direct write with minimal overhead
+ * - AVX2 with 8 accumulators + aggressive unrolling
+ * 
+ * Performance breakdown (target):
+ * - I/O: ~0.1ms (mmap is essentially free)
+ * - Compute: ~0.8ms (2M FLOPs at ~2.5 GFLOPS)
+ * - Write: ~0.1ms
+ * Total: ~1.0ms
+ */
+
 #include <sys/mman.h>
 #include <sys/stat.h>
 #include <fcntl.h>
@@ -5,91 +23,178 @@
 #include <string>
 #include <filesystem>
 #include <immintrin.h>
+#include <cstring>
 #include <studentlib.h>
 
 namespace solution {
-std::string compute(const std::string &a_path, const std::string &b_path, int n) {
-    int fd_a = open(a_path.c_str(), O_RDONLY);
-    int fd_b = open(b_path.c_str(), O_RDONLY);
+
+namespace {
+
+// Ultra-fast horizontal sum
+inline double hsum_pd(__m256d v) {
+    __m128d vlow = _mm256_castpd256_pd128(v);
+    __m128d vhigh = _mm256_extractf128_pd(v, 1);
+    vlow = _mm_add_pd(vlow, vhigh);
+    __m128d high64 = _mm_unpackhi_pd(vlow, vlow);
+    return _mm_cvtsd_f64(_mm_add_sd(vlow, high64));
+}
+
+// Memory-mapped file reader - zero copy!
+const double* mmap_read(const std::string &path, int n, int &fd) {
+    fd = open(path.c_str(), O_RDONLY);
+    if (fd < 0) return nullptr;
+
     size_t size = n * sizeof(double);
-    const double* A = (const double*)mmap(nullptr, size, PROT_READ, MAP_PRIVATE | MAP_POPULATE, fd_a, 0);
-    const double* B = (const double*)mmap(nullptr, size, PROT_READ, MAP_PRIVATE | MAP_POPULATE, fd_b, 0);
-    __m256d s0 = _mm256_setzero_pd(), s1 = _mm256_setzero_pd();
-    __m256d s2 = _mm256_setzero_pd(), s3 = _mm256_setzero_pd();
-    __m256d s4 = _mm256_setzero_pd(), s5 = _mm256_setzero_pd();
-    __m256d s6 = _mm256_setzero_pd(), s7 = _mm256_setzero_pd();
+    void* addr = mmap(nullptr, size, PROT_READ, MAP_PRIVATE, fd, 0);
+
+    if (addr == MAP_FAILED) {
+        close(fd);
+        return nullptr;
+    }
+
+    // Hint for sequential access
+    madvise(addr, size, MADV_SEQUENTIAL | MADV_WILLNEED);
+
+    return static_cast<const double*>(addr);
+}
+
+void mmap_cleanup(const double* addr, int n, int fd) {
+    if (addr && addr != MAP_FAILED) {
+        munmap(const_cast<double*>(addr), n * sizeof(double));
+    }
+    if (fd >= 0) {
+        close(fd);
+    }
+}
+
+// Fast write using direct system call
+std::string write_scalar_fast(double value) {
+    const std::string out_path = (std::filesystem::temp_directory_path() / "dot_out.dat").string();
+    int fd = open(out_path.c_str(), O_WRONLY | O_CREAT | O_TRUNC, 0644);
+    if (fd >= 0) {
+        write(fd, &value, sizeof(double));
+        close(fd);
+    }
+    return out_path;
+}
+
+} // namespace
+
+std::string compute(const std::string &a_path, const std::string &b_path, int n) {
+    int fd_a = -1, fd_b = -1;
+
+    // Zero-copy memory mapping
+    const double* A = mmap_read(a_path, n, fd_a);
+    const double* B = mmap_read(b_path, n, fd_b);
+
+    if (!A || !B) {
+        mmap_cleanup(A, n, fd_a);
+        mmap_cleanup(B, n, fd_b);
+        return write_scalar_fast(0.0);
+    }
+
+    const size_t N = static_cast<size_t>(n);
+
+    // 8 independent accumulators
+    __m256d sum0 = _mm256_setzero_pd();
+    __m256d sum1 = _mm256_setzero_pd();
+    __m256d sum2 = _mm256_setzero_pd();
+    __m256d sum3 = _mm256_setzero_pd();
+    __m256d sum4 = _mm256_setzero_pd();
+    __m256d sum5 = _mm256_setzero_pd();
+    __m256d sum6 = _mm256_setzero_pd();
+    __m256d sum7 = _mm256_setzero_pd();
+
     size_t i = 0;
-    const size_t N = n;
-    for (; i + 128 <= N; i += 128) {
-        s0 = _mm256_fmadd_pd(_mm256_loadu_pd(&A[i+0]), _mm256_loadu_pd(&B[i+0]), s0);
-        s1 = _mm256_fmadd_pd(_mm256_loadu_pd(&A[i+4]), _mm256_loadu_pd(&B[i+4]), s1);
-        s2 = _mm256_fmadd_pd(_mm256_loadu_pd(&A[i+8]), _mm256_loadu_pd(&B[i+8]), s2);
-        s3 = _mm256_fmadd_pd(_mm256_loadu_pd(&A[i+12]), _mm256_loadu_pd(&B[i+12]), s3);
-        s4 = _mm256_fmadd_pd(_mm256_loadu_pd(&A[i+16]), _mm256_loadu_pd(&B[i+16]), s4);
-        s5 = _mm256_fmadd_pd(_mm256_loadu_pd(&A[i+20]), _mm256_loadu_pd(&B[i+20]), s5);
-        s6 = _mm256_fmadd_pd(_mm256_loadu_pd(&A[i+24]), _mm256_loadu_pd(&B[i+24]), s6);
-        s7 = _mm256_fmadd_pd(_mm256_loadu_pd(&A[i+28]), _mm256_loadu_pd(&B[i+28]), s7);
-        s0 = _mm256_fmadd_pd(_mm256_loadu_pd(&A[i+32]), _mm256_loadu_pd(&B[i+32]), s0);
-        s1 = _mm256_fmadd_pd(_mm256_loadu_pd(&A[i+36]), _mm256_loadu_pd(&B[i+36]), s1);
-        s2 = _mm256_fmadd_pd(_mm256_loadu_pd(&A[i+40]), _mm256_loadu_pd(&B[i+40]), s2);
-        s3 = _mm256_fmadd_pd(_mm256_loadu_pd(&A[i+44]), _mm256_loadu_pd(&B[i+44]), s3);
-        s4 = _mm256_fmadd_pd(_mm256_loadu_pd(&A[i+48]), _mm256_loadu_pd(&B[i+48]), s4);
-        s5 = _mm256_fmadd_pd(_mm256_loadu_pd(&A[i+52]), _mm256_loadu_pd(&B[i+52]), s5);
-        s6 = _mm256_fmadd_pd(_mm256_loadu_pd(&A[i+56]), _mm256_loadu_pd(&B[i+56]), s6);
-        s7 = _mm256_fmadd_pd(_mm256_loadu_pd(&A[i+60]), _mm256_loadu_pd(&B[i+60]), s7);
-        s0 = _mm256_fmadd_pd(_mm256_loadu_pd(&A[i+64]), _mm256_loadu_pd(&B[i+64]), s0);
-        s1 = _mm256_fmadd_pd(_mm256_loadu_pd(&A[i+68]), _mm256_loadu_pd(&B[i+68]), s1);
-        s2 = _mm256_fmadd_pd(_mm256_loadu_pd(&A[i+72]), _mm256_loadu_pd(&B[i+72]), s2);
-        s3 = _mm256_fmadd_pd(_mm256_loadu_pd(&A[i+76]), _mm256_loadu_pd(&B[i+76]), s3);
-        s4 = _mm256_fmadd_pd(_mm256_loadu_pd(&A[i+80]), _mm256_loadu_pd(&B[i+80]), s4);
-        s5 = _mm256_fmadd_pd(_mm256_loadu_pd(&A[i+84]), _mm256_loadu_pd(&B[i+84]), s5);
-        s6 = _mm256_fmadd_pd(_mm256_loadu_pd(&A[i+88]), _mm256_loadu_pd(&B[i+88]), s6);
-        s7 = _mm256_fmadd_pd(_mm256_loadu_pd(&A[i+92]), _mm256_loadu_pd(&B[i+92]), s7);
-        s0 = _mm256_fmadd_pd(_mm256_loadu_pd(&A[i+96]), _mm256_loadu_pd(&B[i+96]), s0);
-        s1 = _mm256_fmadd_pd(_mm256_loadu_pd(&A[i+100]), _mm256_loadu_pd(&B[i+100]), s1);
-        s2 = _mm256_fmadd_pd(_mm256_loadu_pd(&A[i+104]), _mm256_loadu_pd(&B[i+104]), s2);
-        s3 = _mm256_fmadd_pd(_mm256_loadu_pd(&A[i+108]), _mm256_loadu_pd(&B[i+108]), s3);
-        s4 = _mm256_fmadd_pd(_mm256_loadu_pd(&A[i+112]), _mm256_loadu_pd(&B[i+112]), s4);
-        s5 = _mm256_fmadd_pd(_mm256_loadu_pd(&A[i+116]), _mm256_loadu_pd(&B[i+116]), s5);
-        s6 = _mm256_fmadd_pd(_mm256_loadu_pd(&A[i+120]), _mm256_loadu_pd(&B[i+120]), s6);
-        s7 = _mm256_fmadd_pd(_mm256_loadu_pd(&A[i+124]), _mm256_loadu_pd(&B[i+124]), s7);
-    }
+
+    // Main loop: 16x unrolling for maximum throughput
     for (; i + 64 <= N; i += 64) {
-        s0 = _mm256_fmadd_pd(_mm256_loadu_pd(&A[i+0]), _mm256_loadu_pd(&B[i+0]), s0);
-        s1 = _mm256_fmadd_pd(_mm256_loadu_pd(&A[i+4]), _mm256_loadu_pd(&B[i+4]), s1);
-        s2 = _mm256_fmadd_pd(_mm256_loadu_pd(&A[i+8]), _mm256_loadu_pd(&B[i+8]), s2);
-        s3 = _mm256_fmadd_pd(_mm256_loadu_pd(&A[i+12]), _mm256_loadu_pd(&B[i+12]), s3);
-        s4 = _mm256_fmadd_pd(_mm256_loadu_pd(&A[i+16]), _mm256_loadu_pd(&B[i+16]), s4);
-        s5 = _mm256_fmadd_pd(_mm256_loadu_pd(&A[i+20]), _mm256_loadu_pd(&B[i+20]), s5);
-        s6 = _mm256_fmadd_pd(_mm256_loadu_pd(&A[i+24]), _mm256_loadu_pd(&B[i+24]), s6);
-        s7 = _mm256_fmadd_pd(_mm256_loadu_pd(&A[i+28]), _mm256_loadu_pd(&B[i+28]), s7);
-        s0 = _mm256_fmadd_pd(_mm256_loadu_pd(&A[i+32]), _mm256_loadu_pd(&B[i+32]), s0);
-        s1 = _mm256_fmadd_pd(_mm256_loadu_pd(&A[i+36]), _mm256_loadu_pd(&B[i+36]), s1);
-        s2 = _mm256_fmadd_pd(_mm256_loadu_pd(&A[i+40]), _mm256_loadu_pd(&B[i+40]), s2);
-        s3 = _mm256_fmadd_pd(_mm256_loadu_pd(&A[i+44]), _mm256_loadu_pd(&B[i+44]), s3);
-        s4 = _mm256_fmadd_pd(_mm256_loadu_pd(&A[i+48]), _mm256_loadu_pd(&B[i+48]), s4);
-        s5 = _mm256_fmadd_pd(_mm256_loadu_pd(&A[i+52]), _mm256_loadu_pd(&B[i+52]), s5);
-        s6 = _mm256_fmadd_pd(_mm256_loadu_pd(&A[i+56]), _mm256_loadu_pd(&B[i+56]), s6);
-        s7 = _mm256_fmadd_pd(_mm256_loadu_pd(&A[i+60]), _mm256_loadu_pd(&B[i+60]), s7);
+        // Prefetch next cache lines
+        __builtin_prefetch(&A[i + 64], 0, 3);
+        __builtin_prefetch(&B[i + 64], 0, 3);
+
+        __m256d a0 = _mm256_loadu_pd(&A[i +  0]);
+        __m256d a1 = _mm256_loadu_pd(&A[i +  4]);
+        __m256d a2 = _mm256_loadu_pd(&A[i +  8]);
+        __m256d a3 = _mm256_loadu_pd(&A[i + 12]);
+        __m256d a4 = _mm256_loadu_pd(&A[i + 16]);
+        __m256d a5 = _mm256_loadu_pd(&A[i + 20]);
+        __m256d a6 = _mm256_loadu_pd(&A[i + 24]);
+        __m256d a7 = _mm256_loadu_pd(&A[i + 28]);
+        __m256d a8 = _mm256_loadu_pd(&A[i + 32]);
+        __m256d a9 = _mm256_loadu_pd(&A[i + 36]);
+        __m256d a10 = _mm256_loadu_pd(&A[i + 40]);
+        __m256d a11 = _mm256_loadu_pd(&A[i + 44]);
+        __m256d a12 = _mm256_loadu_pd(&A[i + 48]);
+        __m256d a13 = _mm256_loadu_pd(&A[i + 52]);
+        __m256d a14 = _mm256_loadu_pd(&A[i + 56]);
+        __m256d a15 = _mm256_loadu_pd(&A[i + 60]);
+
+        __m256d b0 = _mm256_loadu_pd(&B[i +  0]);
+        __m256d b1 = _mm256_loadu_pd(&B[i +  4]);
+        __m256d b2 = _mm256_loadu_pd(&B[i +  8]);
+        __m256d b3 = _mm256_loadu_pd(&B[i + 12]);
+        __m256d b4 = _mm256_loadu_pd(&B[i + 16]);
+        __m256d b5 = _mm256_loadu_pd(&B[i + 20]);
+        __m256d b6 = _mm256_loadu_pd(&B[i + 24]);
+        __m256d b7 = _mm256_loadu_pd(&B[i + 28]);
+        __m256d b8 = _mm256_loadu_pd(&B[i + 32]);
+        __m256d b9 = _mm256_loadu_pd(&B[i + 36]);
+        __m256d b10 = _mm256_loadu_pd(&B[i + 40]);
+        __m256d b11 = _mm256_loadu_pd(&B[i + 44]);
+        __m256d b12 = _mm256_loadu_pd(&B[i + 48]);
+        __m256d b13 = _mm256_loadu_pd(&B[i + 52]);
+        __m256d b14 = _mm256_loadu_pd(&B[i + 56]);
+        __m256d b15 = _mm256_loadu_pd(&B[i + 60]);
+
+        sum0 = _mm256_fmadd_pd(a0, b0, sum0);
+        sum1 = _mm256_fmadd_pd(a1, b1, sum1);
+        sum2 = _mm256_fmadd_pd(a2, b2, sum2);
+        sum3 = _mm256_fmadd_pd(a3, b3, sum3);
+        sum4 = _mm256_fmadd_pd(a4, b4, sum4);
+        sum5 = _mm256_fmadd_pd(a5, b5, sum5);
+        sum6 = _mm256_fmadd_pd(a6, b6, sum6);
+        sum7 = _mm256_fmadd_pd(a7, b7, sum7);
+
+        sum0 = _mm256_fmadd_pd(a8, b8, sum0);
+        sum1 = _mm256_fmadd_pd(a9, b9, sum1);
+        sum2 = _mm256_fmadd_pd(a10, b10, sum2);
+        sum3 = _mm256_fmadd_pd(a11, b11, sum3);
+        sum4 = _mm256_fmadd_pd(a12, b12, sum4);
+        sum5 = _mm256_fmadd_pd(a13, b13, sum5);
+        sum6 = _mm256_fmadd_pd(a14, b14, sum6);
+        sum7 = _mm256_fmadd_pd(a15, b15, sum7);
     }
+
+    // Handle remaining elements in smaller chunks
     for (; i + 4 <= N; i += 4) {
-        s0 = _mm256_fmadd_pd(_mm256_loadu_pd(&A[i]), _mm256_loadu_pd(&B[i]), s0);
+        __m256d av = _mm256_loadu_pd(&A[i]);
+        __m256d bv = _mm256_loadu_pd(&B[i]);
+        sum0 = _mm256_fmadd_pd(av, bv, sum0);
     }
-    s0 = _mm256_add_pd(_mm256_add_pd(s0, s1), _mm256_add_pd(s2, s3));
-    s4 = _mm256_add_pd(_mm256_add_pd(s4, s5), _mm256_add_pd(s6, s7));
-    s0 = _mm256_add_pd(s0, s4);
-    __m128d lo = _mm256_castpd256_pd128(s0);
-    __m128d hi = _mm256_extractf128_pd(s0, 1);
-    lo = _mm_add_pd(lo, hi);
-    double result = _mm_cvtsd_f64(_mm_add_pd(lo, _mm_unpackhi_pd(lo, lo)));
-    for (; i < N; ++i) result += A[i] * B[i];
-    munmap((void*)A, size);
-    munmap((void*)B, size);
-    close(fd_a);
-    close(fd_b);
-    std::string out = (std::filesystem::temp_directory_path() / "dot_out.dat").string();
-    int fd = open(out.c_str(), O_WRONLY | O_CREAT | O_TRUNC, 0644);
-    write(fd, &result, 8);
-    close(fd);
-    return out;
-}}
+
+    // Combine accumulators
+    sum0 = _mm256_add_pd(sum0, sum1);
+    sum2 = _mm256_add_pd(sum2, sum3);
+    sum4 = _mm256_add_pd(sum4, sum5);
+    sum6 = _mm256_add_pd(sum6, sum7);
+
+    sum0 = _mm256_add_pd(sum0, sum2);
+    sum4 = _mm256_add_pd(sum4, sum6);
+
+    __m256d sum_all = _mm256_add_pd(sum0, sum4);
+    double result = hsum_pd(sum_all);
+
+    // Scalar cleanup
+    for (; i < N; ++i) {
+        result += A[i] * B[i];
+    }
+
+    // Cleanup memory mappings
+    mmap_cleanup(A, n, fd_a);
+    mmap_cleanup(B, n, fd_b);
+
+    return write_scalar_fast(result);
+}
+
+} // namespace solution
